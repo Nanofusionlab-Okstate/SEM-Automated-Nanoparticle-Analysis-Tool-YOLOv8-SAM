@@ -156,7 +156,7 @@ Optional region of interest: draw a rectangle or circle with the ROI tools to an
 Click Run Analysis. For each image the app shows the calibration audit, the segmented image, the metrics, the raw data table (click a row to highlight that particle) and the analysis dashboards. The colour theme can be changed afterwards without running the analysis again.
 Export: download the segmented image, the CSV, a ZIP of all outputs, or a PDF report of selected samples. Clear All clears the screen only; saved files in outputs/ are not deleted.
 
-Output files
+## Output files
 
 For each image, files are saved in outputs/<date>_<name>/<image name>/:
 
