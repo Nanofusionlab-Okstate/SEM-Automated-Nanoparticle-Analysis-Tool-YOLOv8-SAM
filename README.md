@@ -88,7 +88,7 @@ Interface and file handling. The colour theme can be changed after a run without
 
 ```
 
-Model weight files (`best12x.pt`, `sam_vit_h_4b8939.pth`) are **not** committed to this repository (see [Model weights](#model-weights)) — they belong at the repository root, alongside `app.py`.
+Model weight files (`best12x.pt`, `sam_vit_h_4b8939.pth`) are **not** committed to this repository (see [Model weights](#model-weights)) - they belong at the repository root, alongside `app.py`.
 
 ## Installation
 
