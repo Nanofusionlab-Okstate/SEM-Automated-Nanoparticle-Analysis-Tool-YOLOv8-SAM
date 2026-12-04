@@ -160,7 +160,7 @@ Export: download the segmented image, the CSV, a ZIP of all outputs, or a PDF re
 
 For each image, files are saved in outputs/<date>_<name>/<image name>/:
 
-File	Content
+## File	Content
 <image>_results.csv	One row per particle: position, area, equivalent diameter, aspect ratio, circularity, nearest-neighbor distance
 <image>_segmented.png	Segmented image with the colour bar
 <image>_segmented_image.png	Segmented image without the colour bar, for figures
@@ -168,7 +168,7 @@ File	Content
 <image>_yolo_boxes.png	Candidate boxes found by the detector (SEM)
 <image>_fft.png, <image>_fft_profile.png	FFT crop and radial profile used for the global FFT spacing
 
-Module overview
+## Module overview
 File	Purpose
 detector.py	YOLOv8 candidate detection, SAM segmentation, watershed de-clustering, adaptive-threshold rescue, size and shape filtering
 data_reader.py	Loads SEM and TEM images (TIFF, DM3/DM4, and standard formats) and normalizes them to 8-bit RGB
