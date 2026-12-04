@@ -47,12 +47,19 @@ The paper describes the SEM pipeline and Perspective Mode. The following were ad
 
 TEM support (new, in development). A SEM / TEM switch in the sidebar selects the microscope type. For TEM:
 scripts/tem_calibration.py reads the pixel size from the TIFF header, measures the scale bar in the information strip below the image, reads its label with OCR and cross-checks the two values. The source used (header, scale bar or fallback) is shown on an audit image, and the information strip is cropped off before analysis.
+
 scripts/tem_segmentation.py segments dark particles on a light background with classical image processing (background correction, thresholding and a watershed split of touching particles). The YOLO model is trained on SEM images, so it is not used for TEM by default.
+
 The analysis, visualization and export steps are shared with SEM.
+
 TEM results have not been compared with ImageJ or another reference method, so treat them as preliminary. Perspective Mode is for SEM micrographs.
+
 Minimum diameter in nm. The size filter is entered as a minimum equivalent diameter in nm and converted to a pixel area for each image from its own calibration, so the same value works at any magnification. Earlier versions used a fixed pixel area of 20 (updated this). A floor of 7 pixels of area (about 3 pixels across) is always applied, because circularity and aspect ratio cannot be measured on smaller objects.
+
 Metrics saved with the image. The values shown in the interface (calibration, particle count, average size, spacing, FFT spacing, surface coverage) are also saved as a picture next to the segmented image (scripts/summarized_image.py).
+
 Batch results table. One table per session with one row per analysed image (scripts/results_workbook.py).
+
 Interface and file handling. The colour theme can be changed after a run without repeating the analysis; Clear All clears the screen but keeps the saved files; results are saved in a folder per user and date; uploaded file names are cleaned before they are used in file paths
 
 ## Repository structure (new updates included)
