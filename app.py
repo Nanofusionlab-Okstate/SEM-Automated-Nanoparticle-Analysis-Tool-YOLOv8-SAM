@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Streamlit front-end for the SEM nanoparticle detection, segmentation, and metrology pipeline.
+Streamlit front-end for the SEM/TEM nanoparticle detection, segmentation, and metrology pipeline.
 
 Author: Karishma Begum
 Year: 2026
@@ -11,6 +11,9 @@ import sys
 import os
 import shutil
 import time
+import re
+import io
+import zipfile
 from PIL import Image
 import pandas as pd
 import numpy as np
@@ -28,20 +31,21 @@ import matplotlib.pyplot as plt
 # -----------------------------
 PROJECT_ROOT = Path(__file__).resolve().parent
 SCRIPTS_DIR  = PROJECT_ROOT / "scripts"
-OUT_BASE_DIR = PROJECT_ROOT / "outputs"
-OUT_BASE_DIR.mkdir(exist_ok=True)
+from datetime import datetime
+OUT_ROOT = PROJECT_ROOT / "outputs"
+OUT_ROOT.mkdir(exist_ok=True)
 
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-# --- Import Validator ---
+ #--- Import Validator ---
 #try:
     #from validator import check_image_viability
     #validator_loaded = True
 #except ImportError:
     #validator_loaded = False
 
-# --- Scale Bar Metric Detection ---
+# --- SEM scale-bar calibration (optional) ---
 TEMPLATE_DIR = SCRIPTS_DIR / "sem_templates"
 try:
     from metrology import SEMCalibrator
@@ -52,6 +56,24 @@ except ImportError:
 except Exception as e:
     st.sidebar.error(f"SEMCalibrator failed to initialize: {e}")
     metrology_loaded = False
+# --- TEM calibration and segmentation modules (optional) ---
+try:
+    from tem_calibration import TEMCalibrator, invert_for_dark_particles
+    tem_calibrator = TEMCalibrator()
+    tem_calibration_loaded = True
+except ImportError:
+    tem_calibration_loaded = False
+try:
+    from tem_segmentation import segment_dark_particles
+except ImportError:
+    segment_dark_particles = None
+# --- Summary image and batch results table (optional) ---
+try:
+    from summarized_image import build_summary_rows, save_summary_image
+    from results_workbook import update_results_workbook
+    summary_image_loaded = True
+except ImportError:
+    summary_image_loaded = False
 
 # -------------------
 # Page layout setting
@@ -66,24 +88,24 @@ st.markdown(
           padding-bottom: 1rem;
           max-width: 100%;
       }
-      .stMetric {
-          background-color: #ffffff;
-          padding: 15px;
-          border-radius: 8px;
-          border: 1px solid #eee;
+      .stMetric, [data-testid="stMetric"] {
+          background-color: transparent;
+          padding: 0;
+          border: none;
+          box-shadow: none;
       }
       [data-testid="stAlert"] p {
           font-size: 15px !important;
           font-weight: 600 !important;
       }
-      /* for the labels on the UI - the total partciles etc */
+      /* Metric labels (Total Particles, Avg Particle Size, ...) */
       [data-testid="stMetricLabel"],
       [data-testid="stMetricLabel"] p {
           font-size: 25px !important;
           color: #333333 !important;
           font-weight: 700 !important;
       }
-      /* for the values on the UI- for the avg psrtcile size etc */
+      /* Metric values */
       [data-testid="stMetricValue"] {
           font-size: 28px !important;
           color: #0d1b2a !important;
@@ -96,6 +118,19 @@ st.markdown(
           padding: 0.2rem 1rem;
           border-radius: 5px;
           border: none;
+      }
+      /* Green download buttons */
+      [data-testid="stDownloadButton"] button {
+          background-color: #28a745;
+          border: none;
+          border-radius: 5px;
+          padding: 0.2rem 1rem;
+      }
+      [data-testid="stDownloadButton"] button:hover {
+          background-color: #218838;
+      }
+      [data-testid="stDownloadButton"] button p {
+          color: white;
       }
     </style>
     """,
@@ -136,11 +171,19 @@ if "dataset_sorter" not in st.session_state:
         except ImportError:
             st.session_state.dataset_sorter = None
 
+def safe_upload_name(name):
+    """
+    Return an uploaded file name that is safe to use in file paths.
+
+    Removes any folder part, replaces characters that are not allowed in file names and
+    strips leading dots, so a name such as "../x.tif" cannot point outside the outputs
+    folder. Normal names (letters, numbers, spaces, dash, underscore) are unchanged.
+    """
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", Path(str(name)).name).strip().lstrip(".")
+    return cleaned or "image"
+
 def clear_workspace():
-    """Wipes output folders, session data, and resets ROI tools."""
-    for folder in OUT_BASE_DIR.glob('*'):
-        if folder.is_dir():
-            shutil.rmtree(folder)
+    """Clear the results held in the session and reset the ROI tools; saved files in the outputs folder are kept."""
     st.session_state.processed_data = []
     st.session_state.report_selection = []
     st.session_state.skipped_log = []
@@ -169,33 +212,56 @@ except ImportError as e:
 # ROI Scaling Logic
 # -----------------------------
 def crop_from_canvas_scaled(img_rgb, json_data, scale):
+    """
+    Crop the image to the last shape drawn on the ROI canvas.
+
+    The canvas shows the image at a reduced size, so canvas coordinates are divided by
+    `scale` to get image pixels. Rectangles are cropped directly; for circles the
+    pixels outside the circle are set to zero.
+
+    Returns:
+        (cropped image, ROI info dict). If there is no valid shape, the full image and None.
+    """
     if json_data is None: return img_rgb, None
     objs = json_data.get("objects", [])
     if not objs: return img_rgb, None
     obj = objs[-1]
     h, w = img_rgb.shape[:2]
-    def unscale(v): return float(v) / float(scale)
-    if obj.get("type") == "rect":
-        l, t = int(max(0, unscale(obj.get("left", 0)))), int(max(0, unscale(obj.get("top", 0))))
-        wd, ht = int(max(1, unscale(obj.get("width", 1)))), int(max(1, unscale(obj.get("height", 1))))
-        r, b = int(min(w, l + wd)), int(min(h, t + ht))
+    kind = str(obj.get("type", "")).lower()
+    off = {"left": 0.0, "top": 0.0, "center": 0.5, "right": 1.0, "bottom": 1.0}
+    sx, sy = float(obj.get("scaleX", 1)), float(obj.get("scaleY", 1))
+    left0, top0 = float(obj.get("left", 0)), float(obj.get("top", 0))
+
+    if kind == "rect":
+        bw, bh = float(obj.get("width", 1)) * sx, float(obj.get("height", 1)) * sy
+        left = left0 - off.get(obj.get("originX", "left"), 0) * bw
+        top = top0 - off.get(obj.get("originY", "top"), 0) * bh
+        l, t = int(max(0, left / scale)), int(max(0, top / scale))
+        r, b = int(min(w, (left + bw) / scale)), int(min(h, (top + bh) / scale))
+        if r <= l or b <= t: return img_rgb, None
         return img_rgb[t:b, l:r].copy(), {"shape": "rect", "x1": l, "y1": t, "x2": r, "y2": b}
-    if obj.get("type") == "circle":
-        ld, td, rd = float(obj.get("left", 0)), float(obj.get("top", 0)), float(obj.get("radius", 1))
-        cx, cy, r = unscale(ld + rd), unscale(td + rd), unscale(rd)
-        x1, y1, x2, y2 = int(max(0, cx-r)), int(max(0, cy-r)), int(min(w, cx+r)), int(min(h, cy+r))
+
+    if kind == "circle":
+        rad = float(obj.get("radius", 1)) * sx
+        left = left0 - off.get(obj.get("originX", "left"), 0) * 2 * rad
+        top = top0 - off.get(obj.get("originY", "top"), 0) * 2 * rad
+        cx, cy, r = (left + rad) / scale, (top + rad) / scale, rad / scale
+        x1, y1 = int(max(0, cx - r)), int(max(0, cy - r))
+        x2, y2 = int(min(w, cx + r)), int(min(h, cy + r))
+        if x2 <= x1 or y2 <= y1: return img_rgb, None
         crop = img_rgb[y1:y2, x1:x2].copy()
         mask = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
-        cv2.circle(mask, (int(cx-x1), int(cy-y1)), int(r), 255, -1)
-        crop[mask == 0] = 0 
+        cv2.circle(mask, (int(cx - x1), int(cy - y1)), int(r), 255, -1)
+        crop[mask == 0] = 0
         return crop, {"shape": "circle", "x1": x1, "y1": y1, "x2": x2, "y2": y2, "mask": mask}
+
     return img_rgb, None
 
 # -----------------------------
 # Analysis Report - PDF Generation
 # -----------------------------
 def generate_final_report(selected_items):
-    """Generates a PDF containing only handpicked analysis results with tables and StdDev."""
+    """Build a PDF report for the selected samples: metrics (mean ± standard deviation), both images and the first 50 particles."""
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=15)
     
@@ -214,7 +280,8 @@ def generate_final_report(selected_items):
         pdf.cell(0, 12, txt=f"Sample: {item['name']}", ln=True, fill=True)
         
         dia_col = 'Eq_Diameter' if 'Eq_Diameter' in item['df'].columns else 'Diameter_nm'
-        std_dev = item['df'][dia_col].std() if not item['df'].empty else 0.0
+        # Population standard deviation (ddof=0), as in the figures and the results table
+        std_dev = item['df'][dia_col].std(ddof=0) if not item['df'].empty else 0.0
         
         pdf.ln(5)
         pdf.set_font("Arial", 'B', 12)
@@ -264,9 +331,30 @@ def generate_final_report(selected_items):
 # Sidebar
 # -----------------------------
 with st.sidebar:
+    user_name = st.text_input(
+        "Enter your name",
+        key="user_name",
+        placeholder="Type your name here",
+        help="Your results are saved in a folder named with today's date and your name, so they stay separate from other users.",
+    )
+    clean_name = re.sub(r"[^A-Za-z0-9_-]", "", user_name.strip()) or "guest"
+    st.session_state.session_id = f"{datetime.now():%Y-%m-%d}_{clean_name}"
+    OUT_BASE_DIR = OUT_ROOT / st.session_state.session_id
+    if clean_name == "guest":
+        st.caption("Please enter your name above. Without a name, your results are saved in the shared 'guest' folder together with other users.")
+
     st.title("SEM Analysis Tool")
     uploaded_files = st.file_uploader("Upload files", type=["jpg", "png", "tif"], accept_multiple_files=True)
 
+    # Microscope type: SEM or TEM
+    st.header("Microscope Type")
+    microscope_type = st.radio("Microscope Type", ["SEM", "TEM"], horizontal=True)
+    is_tem = (microscope_type == "TEM") and tem_calibration_loaded
+    tem_dark_particles = True
+    if is_tem:
+        tem_dark_particles = st.checkbox("Dark particles on light background", value=True)
+
+    
     # Analysis mode selector
     st.header("Analysis Mode")
     analysis_mode = st.selectbox(
@@ -329,28 +417,52 @@ with st.sidebar:
             data=final_pdf_data,
             file_name="Final_Analysis_Report.pdf",
             mime="application/pdf",
-            use_container_width=True
+            width="stretch"
         )
-        if st.button("Clear Report Queue", use_container_width=True):
+        if st.button("Clear Report Queue", width="stretch"):
             st.session_state.report_selection = []
             st.rerun()
 
     st.header("ROI Tools")
     c1, c2 = st.columns(2)
     with c1:
-        if st.button("Navigate", use_container_width=True): st.session_state.roi_mode = "NAVIGATE"
-        if st.button("Rect Area", use_container_width=True): st.session_state.roi_mode = "RECT"
+        if st.button("Navigate", width="stretch"): st.session_state.roi_mode = "NAVIGATE"
+        if st.button("Rect Area", width="stretch"): st.session_state.roi_mode = "RECT"
     with c2:
-        if st.button("Circle Area", use_container_width=True): st.session_state.roi_mode = "CIRCLE"
-        if st.button("Clear All", use_container_width=True, type="secondary"): clear_workspace()
+        if st.button("Circle Area", width="stretch"): st.session_state.roi_mode = "CIRCLE"
+        if st.button("Clear All", width="stretch", type="secondary"): clear_workspace()
     
     st.caption(f"Active Tool: {st.session_state.roi_mode}")
 
     st.header("Calibration")
-    pixel_val = st.number_input("Fallback Pixel [PX]", value=1024)
-    actual_size = st.number_input("Fallback Actual Size", value=30.0)
+    calib_mode = st.radio(
+        "Calibration Mode",
+        ["Automatic", "Manual"],
+        horizontal=True,
+        help="Automatic reads the scale bar from the image. "
+             "Manual uses the values entered below for every image."
+    )
+    manual_calib = calib_mode.startswith("Manual")
+
+    pixel_val = st.number_input("Fallback Pixel [PX]", value=1024, min_value=1, step=1)
+    actual_size = st.number_input("Fallback Actual Size", value=30.0, min_value=0.0)
     unit_input = st.selectbox("Unit", ["nm", "um"])
-    fallback_ratio = round(actual_size / pixel_val, 6) if pixel_val else 0.0
+
+    # Ratio is always expressed in nm/px, matching the automatic calibrator's output
+    unit_to_nm = 1000.0 if unit_input == "um" else 1.0
+    fallback_ratio = round(actual_size * unit_to_nm / pixel_val, 6) if pixel_val else 0.0
+
+    with st.expander("Particle Filters (Standard Mode)"):
+        st.caption("Defaults are applied automatically on every run. Change a value only if you need to.")
+        min_diam_nm = st.number_input(
+            "Minimum diameter [nm]", value=0.0, min_value=0.0, step=1.0,
+            help="Particles with a smaller equivalent diameter are removed. "
+                 "Converted to pixels for every image using its own calibration."
+        )
+        min_circ = st.slider("Minimum circularity", 0.0, 1.0, 0.80, 0.05,
+                             help="1.0 = perfect circle. Particles with lower circularity are removed.")
+        max_aspect = st.number_input("Maximum aspect ratio", value=9.0, min_value=1.0, step=0.5,
+                                     help="Longest side / shortest side. Particles with a higher ratio are removed.")
 
 # -----------------------------
 # Main Workspace
@@ -371,57 +483,85 @@ else:
         manifest_records = []
 
         for idx, file in enumerate(uploaded_files):
+            upload_name = safe_upload_name(file.name)  # safe for paths; used instead of file.name below
             p_val = (idx + 1) / len(uploaded_files)
             progress_text.markdown(f"**Progress:** Processing {idx+1} of {len(uploaded_files)}...")
             prog_bar.progress(p_val)
 
-            img_stem = Path(file.name).stem
+            img_stem = Path(upload_name).stem
             img_folder = OUT_BASE_DIR / img_stem
-            img_folder.mkdir(exist_ok=True)
-            tmp_path = os.path.join("/tmp", file.name)
+            img_folder.mkdir(parents=True, exist_ok=True)
+            tmp_path = os.path.join(tempfile.gettempdir(), st.session_state.session_id + "_" + upload_name)
             with open(tmp_path, "wb") as f: f.write(file.getbuffer())
 
             img_x, img_meta, _ = load(tmp_path)
 
-            # --- Outlier Detection Check (Validator) ---
+            tem_result = None
+            if is_tem:
+                tem_result = tem_calibrator.get_calibration(tmp_path, img_x, fallback_ratio)
+                if tem_result.crop_row:
+                    img_x = img_x[:tem_result.crop_row]
+
+            #--- Outlier Detection Check (Validator) ---
             #if validator_loaded:
-               #is_viable, reason, metrics = check_image_viability(img_x)
-               #if not is_viable:
-                    #st.session_state.skipped_log.append({
-                        #"File": file.name,
-                        #"Reason": reason,
+              # is_viable, reason, metrics = check_image_viability(img_x)
+              # if not is_viable:
+                   # st.session_state.skipped_log.append({
+                       # "File": file.name,
+                       # "Reason": reason,
                     #})
-                    #manifest_records.append({
-                        #"file_name": file.name, 
-                        #"particle_count": 0, 
-                        #"avg_size_nm": 0.0,
-                        #"display_label": "Filtered Out", 
-                        #"tmp_filepath": tmp_path
+                   # manifest_records.append({
+                       # "file_name": file.name, 
+                       # "particle_count": 0, 
+                       # "avg_size_nm": 0.0,
+                       # "display_label": "Filtered Out", 
+                       # "tmp_filepath": tmp_path
                     #})
                     #continue # Skip to next image
 
-            if metrology_loaded:
+            if manual_calib:
+                if fallback_ratio <= 0:
+                    st.error("Manual calibration needs a scale bar length and real size greater than zero.")
+                    st.stop()
+                dyn_ratio, dyn_unit, audit_img = fallback_ratio, "nm", None
+            elif tem_result is not None:
+                dyn_ratio, dyn_unit, audit_img = tem_result.nm_per_px, "nm", tem_result.audit_image
+
+            elif metrology_loaded:
                 dyn_ratio, dyn_unit, audit_img = calibrator.get_calibration(img_x, fallback_ratio)
             else:
-                dyn_ratio, dyn_unit, audit_img = fallback_ratio, unit_input, None
+                dyn_ratio, dyn_unit, audit_img = fallback_ratio, "nm", None
 
             with monitor.container():
-                st.markdown(f"#### Metrology Audit: `{file.name}`")
+                st.markdown(f"#### Metrology Audit: `{upload_name}`")
                 aud_c1, aud_c2 = st.columns([2, 1])
                 with aud_c1:
                     st.image(img_x, width=450)
                 with aud_c2:
-                    if audit_img is not None:
-                        st.image(audit_img, use_column_width=True)
-                        st.success(f"Calibration Coefficient: {dyn_ratio:.2f} {dyn_unit}/px")
+                    if manual_calib:
+                        st.info(
+                            f"Manual calibration: {pixel_val} px = {actual_size:g} {unit_input} "
+                            f"-> {dyn_ratio:.4f} {dyn_unit}/px"
+                        )
+                    elif audit_img is not None:
+                        st.image(audit_img, width='stretch')
+                        st.success(f"Calibration Coefficient: {dyn_ratio:.4f} {dyn_unit}/px")
+                        if tem_result is not None:
+                            st.caption(tem_result.message)
 
             img_for_ai = img_x
             if st.session_state.roi_mode in ["RECT", "CIRCLE"] and st.session_state.roi_json:
                 h_orig, w_orig = img_x.shape[:2]
                 scale = 900 / w_orig
-                img_for_ai, _ = crop_from_canvas_scaled(img_x, st.session_state.roi_json, scale)
-
-            # Route to the perspective-mode or standard-mode pipeline
+                img_for_ai, roi_info = crop_from_canvas_scaled(img_x, st.session_state.roi_json, scale)
+                if roi_info is None:
+                    st.warning("ROI was NOT applied - analysing the whole image. Draw the shape again.")
+                else:
+                     st.info(f"ROI applied: {roi_info['shape']} x {roi_info['x1']}-{roi_info['x2']}, y {roi_info['y1']}-{roi_info['y2']} px")
+            
+            use_inverted = (tem_result is not None) and tem_dark_particles
+            img_for_detection = invert_for_dark_particles(img_for_ai) if use_inverted else img_for_ai
+            # Route to the Perspective or Standard pipeline
             if analysis_mode == "Perspective Mode":
                 (
                     masks, 
@@ -464,7 +604,7 @@ else:
                 
                 seg_path = str(img_folder / f"{img_stem}_segmented.png")
                 
-                if len(masks) > 0 and persp_view_mode == "Heatmap for Contact Angle":
+                if len(masks) > 0 and persp_view_mode == "Contact Angle Heatmap":
                     final_persp_img = visualize_mask(
                         masks=masks, 
                         img=contact_panel, 
@@ -480,23 +620,43 @@ else:
                     cv2.imwrite(seg_path, cv2.cvtColor(contact_panel, cv2.COLOR_RGB2BGR))
 
             else:
+                # Convert the minimum diameter (nm) to a pixel area using this image's own calibration
+                ratio_nm = dyn_ratio * 1000.0 if dyn_unit == "um" else dyn_ratio
+                min_area_px = max(7, int(round(np.pi / 4.0 * (min_diam_nm / ratio_nm) ** 2))) if ratio_nm > 0 else 7
                 # Standard Mode Pipeline Execution
-                masks, boxes, img_used, crop_row, label_found = object_detection(img_for_ai, img_meta, tmp_path)
-
+                t0 = time.perf_counter()
+                if tem_result is not None and segment_dark_particles is not None:
+                    masks, boxes, img_used, crop_row, label_found = segment_dark_particles(
+                        img_for_ai,
+                        min_area_px=min_area_px,
+                        dark_particles=tem_dark_particles,
+                    )
+                else:
+                    masks, boxes, img_used, crop_row, label_found = object_detection(
+                        img_for_detection, img_meta, tmp_path,
+                        skip_label_crop=(tem_result is not None),
+                        min_area_px=min_area_px,
+                        min_circularity=min_circ,
+                        max_aspect_ratio=max_aspect,
+                        out_dir=img_folder,
+                    )
+                t1 = time.perf_counter()
                 csv_path = str(img_folder / f"{img_stem}_results.csv")
                 df_res, figs_res = particle_analysis(
                     masks, boxes, dyn_ratio, csv_path, 
-                    save=True, unit=dyn_unit, raw_img=img_for_ai, 
+                    save=True, unit=dyn_unit, img_for_detection=img_for_detection, 
                     crop_row=crop_row
                 )
-                
+                t2 = time.perf_counter()
                 seg_path = str(img_folder / f"{img_stem}_segmented.png")
                 visualize_mask(
                     masks, img_for_ai, seg_path, crop_row=crop_row, 
                     save=True, df=df_res, cmap_name=user_cmap
                 )
+                t3 = time.perf_counter()
+                print(f"[TIMING] {upload_name}: detection+SAM={t1-t0:.1f}s  analysis={t2-t1:.1f}s  visualize={t3-t2:.1f}s", flush=True)
             
-            # Save Legend-Free Version for Publication
+            # Save a copy without the colour bar for publication figures
             try:
                 full_segmented_mat = cv2.imread(seg_path)
                 if full_segmented_mat is not None:
@@ -514,11 +674,36 @@ else:
             # Store results in session state
             dia_col = 'Eq_Diameter' if 'Eq_Diameter' in df_res.columns else 'Diameter_nm'
             avg_sz = df_res[dia_col].mean() if not df_res.empty else 0.0
-            std_sz = df_res[dia_col].std() if not df_res.empty else 0.0
+            # Population standard deviation (ddof=0), as in the figures and the results table
+            std_sz = df_res[dia_col].std(ddof=0) if not df_res.empty else 0.0
             avg_sz_nm = avg_sz if dyn_unit == "nm" else avg_sz * 1000
+            # Save the values shown on the UI next to the segmented image
+            if summary_image_loaded:
+                try:
+                    summary_rows = build_summary_rows(
+                        df_res, dyn_ratio, dyn_unit, len(masks), dia_col,
+                        is_perspective=(analysis_mode == "Perspective Mode")
+                    )
+                    save_summary_image(seg_path, img_folder / f"{img_stem}_Analyzed.png", summary_rows)
+                except Exception as e:
+                    st.sidebar.warning(f"Could not save the summary image: {e}")
+            # Add this image's row to the batch results table
+            try:
+                update_results_workbook(
+                    xlsx_path=OUT_BASE_DIR / "all_images_results.xlsx",
+                    image_name=upload_name,
+                    df=df_res,
+                    ratio=dyn_ratio,
+                    unit=dyn_unit,
+                    count=len(masks),
+                    diameter_col=dia_col,
+                )
+            except Exception as e:
+                st.sidebar.warning(f"Could not update the results sheet: {e}")
+
 
             st.session_state.processed_data.append({
-                "name": file.name,
+                "name": upload_name,
                 "count": len(masks),
                 "seg": seg_path,
                 "df": df_res,
@@ -529,11 +714,12 @@ else:
                 "masks": masks,
                 "crop_row": crop_row,
                 "original_img": img_for_ai,
-                "mode": analysis_mode
+                "mode": analysis_mode,
+                "theme": user_cmap
             })
             
             manifest_records.append({
-                "file_name": file.name,
+                "file_name": upload_name,
                 "particle_count": len(masks),
                 "avg_size_nm": avg_sz_nm,
                 "display_label": f"{avg_sz:.1f} ± {std_sz:.1f} {dyn_unit}" if len(masks) > 0 else "0.00",
@@ -547,31 +733,64 @@ else:
 
     # --- Outlier Report Display ---
     #if st.session_state.skipped_log:
-        #with st.expander("Quality Control: Auto-Excluded Images", expanded=True):
-            #total_count = len(uploaded_files)
+       # with st.expander("Quality Control: Auto-Excluded Images", expanded=True):
+           # total_count = len(uploaded_files)
             #failed_count = len(st.session_state.skipped_log)
             #passed_count = total_count - failed_count
  
-            #st.markdown(
-               # f"**Total uploaded: {total_count}**  |  **Passed: {passed_count}**  |  **Excluded: {failed_count}**"
-            #)
+           # st.markdown(
+              #  f"**Total uploaded: {total_count}**  |  **Passed: {passed_count}**  |  **Excluded: {failed_count}**"
+           # )
             
-            #st.warning("The following micrographs did not satisfy the shape-based quality criteria required for reliable quantitative analysis and were excluded prior to detection.")
+           # st.warning("The following micrographs did not satisfy the shape-based quality criteria required for reliable quantitative analysis and were excluded prior to detection.")
             #st.table(st.session_state.skipped_log)
 
-    # 2. RESULT FEED
+    # --- Results ---
     if st.session_state.processed_data:
         st.divider()
-        st.subheader("Completed Analysis Stream")
+        hdr_left, hdr_right = st.columns([8, 2])
+        hdr_left.subheader("Completed Analysis Stream")
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for p in OUT_BASE_DIR.rglob("*"):
+                if p.is_file():
+                    zf.write(p, p.relative_to(OUT_BASE_DIR))
+        hdr_right.download_button("Download the ZIP File", zip_buf.getvalue(),
+                                file_name=f"SEM_results_{st.session_state.session_id}.zip", mime="application/zip",
+                                key="dl_zip_all")
         
         for res in reversed(st.session_state.processed_data):
             cur_unit = res['unit']
             surf_cov = res['df'].attrs.get('surface_coverage', 0.0)
             is_persp = res.get("mode") == "Perspective Mode"
+                        # Re-apply the selected colour theme without re-running detection
+            if (not is_persp) and res.get("theme") != user_cmap and len(res['masks']) > 0:
+                try:
+                    visualize_mask(
+                        res['masks'], res['original_img'], res['seg'],
+                        crop_row=res['crop_row'], save=True,
+                        df=res['df'], cmap_name=user_cmap
+                    )
+                    # Refresh the publication copy (no colour bar) as well
+                    full_mat = cv2.imread(res['seg'])
+                    if full_mat is not None:
+                        cr = res['crop_row']
+                        clean = full_mat[0:cr, :] if (cr is not None and cr > 0) else full_mat[0:int(full_mat.shape[0] * 0.88), :]
+                        cv2.imwrite(str(Path(res['folder']) / f"{Path(res['name']).stem}_segmented_image.png"), clean)
+                    res["theme"] = user_cmap
+                    if summary_image_loaded:
+                        _dia = 'Eq_Diameter' if 'Eq_Diameter' in res['df'].columns else f"Diameter_{res['unit']}"
+                        save_summary_image(
+                            res['seg'],
+                            Path(res['folder']) / f"{Path(res['name']).stem}_Analyzed.png",
+                            build_summary_rows(res['df'], res['ratio'], res['unit'], res['count'], _dia)
+                        )
+                except Exception as e:
+                    st.sidebar.warning(f"Theme update failed for {res['name']}: {e}")
             dia_key = 'Eq_Diameter' if 'Eq_Diameter' in res['df'].columns else f'Diameter_{cur_unit}'
             
             with st.container():
-                st.markdown(f"### {res['name']} `{['Standard Top-Down Mode', 'Perspective Contact Angle'][is_persp]}`")
+                st.markdown(f"### {res['name']} `{['Standard Mode', 'Perspective Mode'][is_persp]}`")
                 c_vis, c_info = st.columns([7, 3])
                 
                 with c_vis:
@@ -585,16 +804,16 @@ else:
                     )
 
                     if viz_mode == "Semantic Transformation":
-                        st.image(paper_img, use_column_width=True)
+                        st.image(paper_img, width='stretch')
                         img_btn_data = cv2.imencode('.png', cv2.cvtColor(paper_img, cv2.COLOR_RGB2BGR))[1].tobytes()
                         img_file_name = f"semantic_image_{res['name']}.png"
                     else:
-                        st.image(res['seg'], use_column_width=True)
+                        st.image(res['seg'], width='stretch')
                         with open(res['seg'], "rb") as file:
                             img_btn_data = file.read()
                         img_file_name = f"{Path(res['name']).stem}.png"
 
-                    if st.button(f"Add {res['name']} to Report", key=f"add_rpt_{res['name']}", use_container_width=True):
+                    if st.button(f"Add {res['name']} to Report", key=f"add_rpt_{res['name']}", width="stretch"):
                         selection = {
                             "name": res['name'],
                             "count": res['count'],
@@ -636,6 +855,7 @@ else:
                         )
                 
                 with c_info:
+                    st.metric("Calibration", f"{res['ratio']:.3f} {cur_unit}/px")
                     st.metric("Total Particles", f"{res['count']}")
                     if not res['df'].empty:
                         avg_size = res['df'][dia_key].mean()
@@ -650,7 +870,7 @@ else:
                                 avg_h = res['df'][f'Height_{cur_unit}'].mean()
                                 st.metric("Avg Particle Height", f"{avg_h:.1f} {cur_unit}")
                     
-                    st.markdown("---")
+                    
                     avg_nnd = res['df']['Nearest_Neighbor_Dist'].mean() if not res['df'].empty else 0.0
                     st.metric(f"Avg Spacing (NND)", f"{avg_nnd:.1f} {cur_unit}")
                     
@@ -683,7 +903,7 @@ else:
                             # Modern Streamlit: row-click selection on the dataframe itself.
                             event = st.dataframe(
                                 display_df,
-                                use_container_width=True,
+                                width="stretch",
                                 on_select="rerun",
                                 selection_mode="single-row",
                                 key=f"raw_data_select_{res['name']}"
@@ -693,7 +913,7 @@ else:
                                 selected_particle_id = int(display_df.iloc[sel_rows[0]]["Particle_ID"])
                         except TypeError:
                             # Fallback picker for Streamlit versions without row-selection support
-                            st.dataframe(display_df, use_container_width=True)
+                            st.dataframe(display_df, width="stretch")
                             particle_ids = display_df["Particle_ID"].tolist() if "Particle_ID" in display_df.columns else []
                             if particle_ids:
                                 picked = st.selectbox(
@@ -712,16 +932,16 @@ else:
                                 st.success(f"Highlighting Particle_ID {selected_particle_id}")
                                 hc1, hc2 = st.columns([3, 2])
                                 with hc1:
-                                    st.image(hl_img, caption=f"Full image — Particle {selected_particle_id} outlined", use_column_width=True)
+                                    st.image(hl_img, caption=f"Full image — Particle {selected_particle_id} outlined", width='stretch')
                                 with hc2:
                                     if hl_crop is not None:
-                                        st.image(hl_crop, caption="Zoomed-in crop", use_column_width=True)
+                                        st.image(hl_crop, caption="Zoomed-in crop", width='stretch')
                             else:
                                 st.warning(f"Could not locate Particle_ID {selected_particle_id} on the image.")
                     
                     with tab2:
                         if "trends" in res['figs']:
-                            st.plotly_chart(res['figs']["trends"], use_container_width=True)
+                            st.plotly_chart(res['figs']["trends"], width="stretch")
 
                     with tab3:
                         st.markdown("##### Axis Tuning")
@@ -747,7 +967,7 @@ else:
 
                         if "dist" in tuned_figs:
                             tuned_figs["dist"].update_layout(height=500) 
-                            st.plotly_chart(tuned_figs["dist"], use_container_width=True)
+                            st.plotly_chart(tuned_figs["dist"], width="stretch")
                             
                             if not res['df'].empty:
                                 d50 = np.percentile(res['df'][dia_key], 50)
@@ -758,7 +978,7 @@ else:
                         st.markdown("---")
                     with tab4:
                             from analysis import generate_publication_figure
-                            fig = generate_publication_figure(res['df'], save=False)
+                            fig = generate_publication_figure(res['df'], cmap_name=user_cmap, save=False)
                             if fig is not None:
                               st.pyplot(fig)
 
@@ -840,7 +1060,7 @@ else:
                 st.markdown("#### Clustering Log")
                 st.dataframe(
                     updated_manifest[["file_name", "particle_count", "display_label", "group_category"]],
-                    use_container_width=True,
+                    width="stretch",
                     column_config={
                         "file_name": "Micrograph Name", 
                         "particle_count": "Accurate Particle Count",
@@ -849,7 +1069,7 @@ else:
                     }
                 )
 
-                if st.button("Save Sorted Categories into Folders", use_container_width=True):
+                if st.button("Save Sorted Categories into Folders", width="stretch"):
                     save_progress = st.empty()
                     save_progress.info("Sorting file pathways and deploying structural groupings onto output storage...")
                     
@@ -861,7 +1081,7 @@ else:
                         
                         sanitized_grp = unified_grp_name.replace("/", "_").replace(" ", "_").replace("~", "").replace("(", "").replace(")", "")
                         cluster_folder = OUT_BASE_DIR / sanitized_grp
-                        cluster_folder.mkdir(exist_ok=True)
+                        cluster_folder.mkdir(parents=True, exist_ok=True)
                         
                         f_name = row["file_name"]
                         f_stem = Path(f_name).stem
@@ -883,7 +1103,7 @@ else:
                     
     elif uploaded_files and st.session_state.roi_mode != "NAVIGATE":
         st.subheader("Define the Region Of Interest")
-        ref_path = os.path.join("/tmp", uploaded_files[0].name)
+        ref_path = os.path.join(tempfile.gettempdir(), safe_upload_name(uploaded_files[0].name))
         with open(ref_path, "wb") as f: f.write(uploaded_files[0].getbuffer())
         ref_img, _, _ = load(ref_path)
         h0, w0 = ref_img.shape[:2]
@@ -902,4 +1122,7 @@ else:
             drawing_mode=mode_map.get(st.session_state.roi_mode, "rect"),
             key=f"canvas_{st.session_state.canvas_key}"
         )
-        st.session_state.roi_json = canvas_res.json_data
+        if canvas_res.json_data and canvas_res.json_data.get("objects"):
+           st.session_state.roi_json = canvas_res.json_data
+           n_shapes = len(canvas_res.json_data["objects"]) if canvas_res.json_data else 0
+           st.caption(f"Shapes received from canvas: {n_shapes}")
