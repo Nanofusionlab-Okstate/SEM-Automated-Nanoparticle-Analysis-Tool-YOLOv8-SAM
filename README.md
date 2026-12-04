@@ -2,7 +2,7 @@
 
 Machine-learning framework for quantitative SEM nanoparticle metrology using object detection (YOLOv8) and instance segmentation (Segment Anything / SAM). Companion code for the paper:
 
-> **Machine Learning Integrated Quantitative SEM Analytics Using Object Detection and Instance Segmentation for Nanoparticle Metrology**
+> **Machine Learning Integrated Object Detection and Instance Segmentation for Automated Qualitative Nanoparticle Metrology in Electron Microscopy**
 > 
 > Karishma Begum, Vikas Reddy Paduri, Nagarajan Anna Ramesh Babu, Ritesh Sachan*
 > Oklahoma State University, School of Mechanical and Aerospace Engineering
@@ -187,11 +187,11 @@ If you use this code, please cite:
 
 ```bibtex
 @article{begum_sem_ml_framework,
-  title   = {Machine Learning Integrated Quantitative SEM Analytics Using Object Detection and Instance Segmentation for Nanoparticle Metrology},
+  title   = {Machine Learning Integrated Object Detection and Instance Segmentation for Automated Qualitative Nanoparticle Metrology in Electron Microscopy},
   author  = {Begum, Karishma and Paduri, Vikas Reddy and Ramesh Babu, Nagarajan Anna and Sachan, Ritesh},
   journal = {TBD},
   year    = {2026},
-  note    = {Manuscript in preparation / under review}
+  note    = {Manuscript under review}
 }
 ```
 *(Update with the final journal, volume, page, and DOI once published.)*
